@@ -15,6 +15,7 @@ from __future__ import annotations
 import inspect
 import logging
 import time
+from functools import wraps
 from importlib.metadata import version
 from typing import TYPE_CHECKING
 
@@ -23,7 +24,11 @@ import httpx
 from oaipmh_scythe.iterator import BaseOAIIterator, OAIItemIterator
 from oaipmh_scythe.models import Header, Identify, MetadataFormat, OAIItem, Record, Set
 from oaipmh_scythe.response import OAIResponse
-from oaipmh_scythe.utils import filter_dict_except_resumption_token, log_response, remove_none_values
+from oaipmh_scythe.utils import (
+    filter_dict_except_resumption_token,
+    log_response,
+    remove_none_values,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -47,6 +52,40 @@ DEFAULT_CLASS_MAP = {
     "ListMetadataFormats": MetadataFormat,
     "Identify": Identify,
 }
+
+
+def retry_on_errors(max_retries=5, backoff=1):
+    """Decorator to retry function calls on connection/timeout errors."""
+
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            for attempt in range(max_retries + 1):
+                try:
+                    return func(*args, **kwargs)
+                except (
+                    httpx.TimeoutException,
+                    httpx.ConnectError,
+                    httpx.RemoteProtocolError,
+                    httpx.HTTPError,
+                ) as e:
+                    if attempt == max_retries:
+                        logger.error(
+                            "Final error after %d attempts: %s", max_retries + 1, str(e)
+                        )
+                        raise
+                    wait_time = backoff * (2**attempt)  # Exponential backoff
+                    logger.warning(
+                        "Error on attempt %d: %s. Retrying in %d seconds",
+                        attempt + 1,
+                        str(e),
+                        wait_time,
+                    )
+                    time.sleep(wait_time)
+
+        return wrapper
+
+    return decorator
 
 
 class Scythe:
@@ -81,6 +120,7 @@ class Scythe:
         http_method: str = "GET",
         iterator: type[BaseOAIIterator] = OAIItemIterator,
         max_retries: int = 0,
+        backoff: int = 1,
         retry_status_codes: Iterable[int] | None = None,
         default_retry_after: int | float = 60,
         class_mapping: dict[str, type[OAIItem]] | None = None,
@@ -95,8 +135,11 @@ class Scythe:
         if inspect.isclass(iterator) and issubclass(iterator, BaseOAIIterator):
             self.iterator = iterator
         else:
-            raise TypeError(f"Argument 'iterator' must be subclass of {BaseOAIIterator.__name__}")
+            raise TypeError(
+                f"Argument 'iterator' must be subclass of {BaseOAIIterator.__name__}"
+            )
         self.max_retries = max_retries
+        self.retry_backoff = backoff
         self.retry_status_codes = retry_status_codes or (503,)
         if default_retry_after <= 0:
             raise ValueError(
@@ -108,7 +151,9 @@ class Scythe:
         self.encoding = encoding
         self.auth = auth
         if timeout <= 0:
-            raise ValueError(f"Invalid value for 'timeout': {timeout}. Timeout must be positive int or float.")
+            raise ValueError(
+                f"Invalid value for 'timeout': {timeout}. Timeout must be positive int or float."
+            )
         self.timeout = timeout
         self._client: httpx.Client | None = None
 
@@ -152,11 +197,14 @@ class Scythe:
         return self
 
     def __exit__(
-        self, exc_type: type[BaseException] | None, exc_val: type[BaseException] | None, exc_tb: TracebackType | None
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: type[BaseException] | None,
+        exc_tb: TracebackType | None,
     ) -> None:
         self.close()
 
-    def harvest(self, query: dict[str, str]) -> OAIResponse:
+    def _harvest(self, query: dict[str, str]) -> OAIResponse:
         """Perform an HTTP request to the OAI server with the given parameters.
 
         Send an OAI-PMH request to the server using the specified parameters. Handle retry logic
@@ -173,13 +221,29 @@ class Scythe:
         """
         http_response = self._request(query)
         for _ in range(self.max_retries):
-            if httpx.codes.is_error(http_response.status_code) and http_response.status_code in self.retry_status_codes:
+            if (
+                httpx.codes.is_error(http_response.status_code)
+                and http_response.status_code in self.retry_status_codes
+            ):
                 retry_after = self.get_retry_after(http_response)
-                logger.warning("HTTP %d! Retrying after %d seconds...", http_response.status_code, retry_after)
+                logger.warning(
+                    "HTTP %d! Retrying after %d seconds...",
+                    http_response.status_code,
+                    retry_after,
+                )
                 time.sleep(retry_after)
                 http_response = self._request(query)
         http_response.raise_for_status()
         return OAIResponse(http_response, params=query)
+
+    def harvest(self, query: dict[str, str]) -> OAIResponse:
+        """Wrap the harvest method with a retry decorator."""
+
+        @retry_on_errors(max_retries=self.max_retries, backoff=self.retry_backoff)
+        def _harvest_with_retry():
+            return self._harvest(query)
+
+        return _harvest_with_retry()
 
     def _request(self, query: dict[str, str]) -> httpx.Response:
         """Send an HTTP request to the OAI server using the configured HTTP method and given query parameters.
@@ -291,7 +355,9 @@ class Scythe:
         query = remove_none_values(filter_dict_except_resumption_token(_query))
         yield from self.iterator(self, query, ignore_deleted=ignore_deleted)
 
-    def list_sets(self, resumption_token: str | None = None) -> Iterator[OAIResponse | Set]:
+    def list_sets(
+        self, resumption_token: str | None = None
+    ) -> Iterator[OAIResponse | Set]:
         """Issue a ListSets request to the OAI server.
 
         Send a request to list all sets defined in the OAI server. Sets are used to categorize records in the OAI
@@ -335,7 +401,9 @@ class Scythe:
         query = {"verb": "Identify"}
         return Identify(self.harvest(query))
 
-    def get_record(self, identifier: str, metadata_prefix: str = "oai_dc") -> OAIResponse | Record:
+    def get_record(
+        self, identifier: str, metadata_prefix: str = "oai_dc"
+    ) -> OAIResponse | Record:
         """Issue a GetRecord request to the OAI server.
 
         Send a request to the OAI server to retrieve a specific record. The request is constructed with the provided
@@ -365,7 +433,9 @@ class Scythe:
         }
         return next(iter(self.iterator(self, query)))
 
-    def list_metadata_formats(self, identifier: str | None = None) -> Iterator[OAIResponse | MetadataFormat]:
+    def list_metadata_formats(
+        self, identifier: str | None = None
+    ) -> Iterator[OAIResponse | MetadataFormat]:
         """Issue a ListMetadataFormats request to the OAI server.
 
         Send a request to list the metadata formats available from the OAI server. This can be done for the entire

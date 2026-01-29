@@ -45,9 +45,9 @@ def test_context_manager() -> None:
 
 
 def test_override_encoding(scythe: Scythe, respx_mock: MockRouter) -> None:
-    mock_route = respx_mock.get("https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc").mock(
-        return_value=httpx.Response(200)
-    )
+    mock_route = respx_mock.get(
+        "https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc"
+    ).mock(return_value=httpx.Response(200))
     custom_encoding = "latin_1"
     scythe.encoding = custom_encoding
     oai_response = scythe.harvest(query)
@@ -56,7 +56,9 @@ def test_override_encoding(scythe: Scythe, respx_mock: MockRouter) -> None:
 
 
 def test_post_method(scythe: Scythe, respx_mock: MockRouter) -> None:
-    mock_route = respx_mock.post("https://zenodo.org/oai2d").mock(return_value=httpx.Response(200))
+    mock_route = respx_mock.post("https://zenodo.org/oai2d").mock(
+        return_value=httpx.Response(200)
+    )
     scythe.http_method = "POST"
     oai_response = scythe.harvest(query)
     assert mock_route.called
@@ -64,9 +66,9 @@ def test_post_method(scythe: Scythe, respx_mock: MockRouter) -> None:
 
 
 def test_no_retry(scythe: Scythe, respx_mock: MockRouter) -> None:
-    mock_route = respx_mock.get("https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc").mock(
-        return_value=httpx.Response(503)
-    )
+    mock_route = respx_mock.get(
+        "https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc"
+    ).mock(return_value=httpx.Response(503))
     with suppress(httpx.HTTPStatusError):
         scythe.harvest(query)
     assert mock_route.call_count == 1
@@ -76,9 +78,9 @@ def test_retry_on_503(scythe: Scythe, respx_mock: MockRouter, mocker) -> None:
     scythe.max_retries = 3
     scythe.default_retry_after = 0
     mock_sleep = mocker.patch("time.sleep")
-    mock_route = respx_mock.get("https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc").mock(
-        return_value=httpx.Response(503, headers={"retry-after": "10"})
-    )
+    mock_route = respx_mock.get(
+        "https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc"
+    ).mock(return_value=httpx.Response(503, headers={"retry-after": "10"}))
     with suppress(httpx.HTTPStatusError):
         scythe.harvest(query)
     assert mock_route.call_count == 4
@@ -86,13 +88,15 @@ def test_retry_on_503(scythe: Scythe, respx_mock: MockRouter, mocker) -> None:
     mock_sleep.assert_called_with(10)
 
 
-def test_retry_on_503_without_retry_after_header(scythe: Scythe, respx_mock: MockRouter, mocker) -> None:
+def test_retry_on_503_without_retry_after_header(
+    scythe: Scythe, respx_mock: MockRouter, mocker
+) -> None:
     scythe.max_retries = 3
     scythe.default_retry_after = 0
     mock_sleep = mocker.patch("time.sleep")
-    mock_route = respx_mock.get("https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc").mock(
-        return_value=httpx.Response(503, headers=None)
-    )
+    mock_route = respx_mock.get(
+        "https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc"
+    ).mock(return_value=httpx.Response(503, headers=None))
     with suppress(httpx.HTTPStatusError):
         scythe.harvest(query)
     assert mock_route.call_count == 4
@@ -100,9 +104,9 @@ def test_retry_on_503_without_retry_after_header(scythe: Scythe, respx_mock: Moc
 
 
 def test_retry_on_custom_code(scythe: Scythe, respx_mock: MockRouter, mocker) -> None:
-    mock_route = respx_mock.get("https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc").mock(
-        return_value=httpx.Response(500)
-    )
+    mock_route = respx_mock.get(
+        "https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc"
+    ).mock(return_value=httpx.Response(500))
     scythe.max_retries = 3
     scythe.default_retry_after = 0
     mock_sleep = mocker.patch("time.sleep")
@@ -111,6 +115,54 @@ def test_retry_on_custom_code(scythe: Scythe, respx_mock: MockRouter, mocker) ->
         scythe.harvest(query)
     assert mock_route.call_count == 4
     assert mock_sleep.call_count == 3
+
+
+def test_retry_on_timeout_error(scythe: Scythe, respx_mock: MockRouter) -> None:
+    mock_route = respx_mock.get(
+        "https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc"
+    ).mock(side_effect=httpx.TimeoutException)
+    scythe.max_retries = 3
+    scythe.retry_backoff = 0
+    scythe.default_retry_after = 0
+    with suppress(httpx.TimeoutException):
+        scythe.harvest(query)
+    assert mock_route.call_count == 4
+
+
+def test_retry_on_connect_error(scythe: Scythe, respx_mock: MockRouter) -> None:
+    mock_route = respx_mock.get(
+        "https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc"
+    ).mock(side_effect=httpx.ConnectError)
+    scythe.max_retries = 3
+    scythe.retry_backoff = 0
+    scythe.default_retry_after = 0
+    with suppress(httpx.ConnectError):
+        scythe.harvest(query)
+    assert mock_route.call_count == 4
+
+
+def test_retry_on_remote_protocol_error(scythe: Scythe, respx_mock: MockRouter) -> None:
+    mock_route = respx_mock.get(
+        "https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc"
+    ).mock(side_effect=httpx.RemoteProtocolError)
+    scythe.max_retries = 3
+    scythe.retry_backoff = 0
+    scythe.default_retry_after = 0
+    with suppress(httpx.RemoteProtocolError):
+        scythe.harvest(query)
+    assert mock_route.call_count == 4
+
+
+def test_retry_on_http_error(scythe: Scythe, respx_mock: MockRouter) -> None:
+    mock_route = respx_mock.get(
+        "https://zenodo.org/oai2d?verb=ListIdentifiers&metadataPrefix=oai_dc"
+    ).mock(side_effect=httpx.HTTPError("HTTP error"))
+    scythe.max_retries = 3
+    scythe.retry_backoff = 0
+    scythe.default_retry_after = 0
+    with suppress(httpx.HTTPError):
+        scythe.harvest(query)
+    assert mock_route.call_count == 4
 
 
 def test_no_auth_arguments():
